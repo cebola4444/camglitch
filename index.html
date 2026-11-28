@@ -1,0 +1,855 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+  <title>Webcam Face Detection Monitor</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #000;
+      overflow: hidden;
+      width: 100%;
+      height: 100%;
+    }
+
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      background: #000;
+    }
+
+    #startOverlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+      color: #fff;
+      font-family: system-ui, Arial, sans-serif;
+      font-size: 18px;
+      letter-spacing: 0.5px;
+      text-align: center;
+      padding: 24px;
+      user-select: none;
+      z-index: 10;
+    }
+
+    #startOverlay button {
+      appearance: none;
+      border: 1px solid rgba(255,255,255,0.2);
+      background: rgba(255,255,255,0.06);
+      color: #fff;
+      padding: 14px 18px;
+      border-radius: 14px;
+      font-size: 16px;
+      cursor: pointer;
+    }
+
+    #startOverlay .hint {
+      margin-top: 12px;
+      opacity: 0.65;
+      font-size: 13px;
+      line-height: 1.4;
+      max-width: 600px;
+    }
+
+    video {
+      position: fixed;
+      left: -9999px;
+      top: -9999px;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="startOverlay">
+    <div>
+      <button id="startBtn">CLIQUE PARA INICIAR A CÂMERA</button>
+      <div class="hint">
+        Use HTTPS ou localhost, permita a câmera e mantenha o tablet na energia.
+      </div>
+    </div>
+  </div>
+
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+
+  <script type="module">
+    import {
+      FaceDetector,
+      FilesetResolver
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/vision_bundle.mjs";
+
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d", { alpha: false });
+
+    const video = document.getElementById("video");
+    const startBtn = document.getElementById("startBtn");
+    const overlay = document.getElementById("startOverlay");
+
+    const camBuffer = document.createElement("canvas");
+    const camCtx = camBuffer.getContext("2d", { willReadFrequently: true });
+
+    const frameCanvas = document.createElement("canvas");
+    const frameCtx = frameCanvas.getContext("2d", { willReadFrequently: true });
+
+    let W = 0;
+    let H = 0;
+    let DPR = 1;
+
+    let started = false;
+    let wakeLock = null;
+    let faceDetector = null;
+    let lastVideoTime = -1;
+    let resizeTimer = null;
+
+    const cameraFacingMode = "user";
+
+    let detectedFaces = [];
+    let nextFaceId = 1;
+
+    const detectionHoldMs = 320;
+    const faceMatchDistance = 70;
+
+    let processScale = 0.16;
+    let PW = 0;
+    let PH = 0;
+
+    const detectionIntervalMs = 220;
+    let lastDetectionRun = 0;
+
+    const trailFadeAlpha = 0.08;
+    const clearTrailEveryMs = 3500;
+    let lastTrailClear = 0;
+    let frameCounter = 0;
+
+    let lastHasFace = false;
+    let lockInUntil = 0;
+    const LOCKIN_DURATION_MS = 220;
+
+    let faceCycleIndex = 0;
+    let lastFaceCycleSwitch = 0;
+    const FACE_SWITCH_INTERVAL_MS = 900;
+
+    const MODEL_URL =
+      "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite";
+
+    function getViewportSize() {
+      const vv = window.visualViewport;
+      const width = vv ? vv.width : window.innerWidth;
+      const height = vv ? vv.height : window.innerHeight;
+      return { width, height };
+    }
+
+    function getDeviceProfile() {
+      const { width, height } = getViewportSize();
+      const shortest = Math.min(width, height);
+      const ua = navigator.userAgent || "";
+
+      const isTouch = navigator.maxTouchPoints > 0;
+      const isMobileUA = /Android|iPhone|iPod/i.test(ua);
+      const isTabletUA = /iPad|Tablet/i.test(ua) || (isTouch && shortest >= 600);
+      const isPhone = isMobileUA && shortest < 600;
+      const isTablet = !isPhone && (isTabletUA || (isTouch && shortest >= 600));
+
+      return { width, height, isPhone, isTablet, isTouch };
+    }
+
+    function chooseProcessScale() {
+      const profile = getDeviceProfile();
+      const longest = Math.max(profile.width, profile.height);
+
+      if (profile.isPhone) {
+        if (longest <= 900) return 0.24;
+        return 0.25;
+      }
+
+      if (profile.isTablet) {
+        if (longest <= 1400) return 0.25;
+        return 0.26;
+      }
+
+      return 0.3;
+    }
+
+    function computeCoverRect(srcW, srcH, dstW, dstH) {
+      const srcAspect = srcW / srcH;
+      const dstAspect = dstW / dstH;
+
+      let drawW, drawH, drawX, drawY;
+
+      if (srcAspect > dstAspect) {
+        drawH = dstH;
+        drawW = drawH * srcAspect;
+        drawX = (dstW - drawW) * 0.5;
+        drawY = 0;
+      } else {
+        drawW = dstW;
+        drawH = drawW / srcAspect;
+        drawX = 0;
+        drawY = (dstH - drawH) * 0.5;
+      }
+
+      return { x: drawX, y: drawY, w: drawW, h: drawH };
+    }
+
+    function resizeCanvas() {
+      const vp = getViewportSize();
+
+      DPR = Math.min(window.devicePixelRatio || 1, 1.0);
+
+      W = Math.max(1, Math.floor(vp.width * DPR));
+      H = Math.max(1, Math.floor(vp.height * DPR));
+
+      canvas.width = W;
+      canvas.height = H;
+
+      processScale = chooseProcessScale();
+      PW = Math.max(160, Math.floor(W * processScale));
+      PH = Math.max(160, Math.floor(H * processScale));
+
+      camBuffer.width = PW;
+      camBuffer.height = PH;
+
+      frameCanvas.width = PW;
+      frameCanvas.height = PH;
+
+      ctx.imageSmoothingEnabled = true;
+      camCtx.imageSmoothingEnabled = false;
+      frameCtx.imageSmoothingEnabled = true;
+
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, W, H);
+
+      camCtx.fillStyle = "#000";
+      camCtx.fillRect(0, 0, PW, PH);
+    }
+
+    function scheduleResize() {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeCanvas();
+      }, 150);
+    }
+
+    async function requestWakeLock() {
+      if (!("wakeLock" in navigator)) return;
+      try {
+        wakeLock = await navigator.wakeLock.request("screen");
+      } catch (err) {
+        console.error("Erro ao ativar wake lock:", err);
+      }
+    }
+
+    async function requestFullscreen() {
+      try {
+        const el = document.documentElement;
+        if (document.fullscreenElement) return;
+
+        if (el.requestFullscreen) {
+          await el.requestFullscreen({ navigationUI: "hide" });
+        } else if (el.webkitRequestFullscreen) {
+          el.webkitRequestFullscreen();
+        } else if (el.msRequestFullscreen) {
+          el.msRequestFullscreen();
+        }
+      } catch (err) {
+        console.log("Fullscreen não disponível ou foi bloqueado:", err);
+      }
+    }
+
+    async function initFaceDetector() {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm"
+      );
+
+      faceDetector = await FaceDetector.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: MODEL_URL,
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        minDetectionConfidence: 0.5,
+        minSuppressionThreshold: 0.3
+      });
+    }
+
+    function buildCameraConstraints() {
+      const profile = getDeviceProfile();
+      const aspectRatio = profile.width / profile.height;
+
+      if (profile.isPhone) {
+        return {
+          facingMode: cameraFacingMode,
+          width: { ideal: 720 },
+          height: { ideal: 1280 },
+          aspectRatio: { ideal: aspectRatio }
+        };
+      }
+
+      if (profile.isTablet) {
+        return {
+          facingMode: cameraFacingMode,
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          aspectRatio: { ideal: aspectRatio }
+        };
+      }
+
+      return {
+        facingMode: cameraFacingMode,
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        aspectRatio: { ideal: aspectRatio }
+      };
+    }
+
+    async function startCamera() {
+      if (started) return;
+      started = true;
+
+      try {
+        await requestFullscreen();
+        await requestWakeLock();
+        await initFaceDetector();
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: buildCameraConstraints(),
+          audio: false
+        });
+
+        video.srcObject = stream;
+        video.muted = true;
+        video.setAttribute("playsinline", "");
+        video.setAttribute("webkit-playsinline", "");
+
+        await video.play();
+
+        overlay.style.display = "none";
+        lastTrailClear = performance.now();
+        requestAnimationFrame(loop);
+      } catch (err) {
+        console.error(err);
+        drawBootStatus("Não foi possível iniciar câmera / detector");
+      }
+    }
+
+    function drawBootStatus(txt) {
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.fillStyle = "#fff";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = `${Math.max(16, Math.floor(W * 0.02))}px system-ui, Arial, sans-serif`;
+      ctx.fillText(txt, W * 0.5, H * 0.5);
+    }
+
+    function boxCenter(box) {
+      return {
+        x: box.x + box.w * 0.5,
+        y: box.y + box.h * 0.5
+      };
+    }
+
+    function centerDistance(a, b) {
+      const ca = boxCenter(a);
+      const cb = boxCenter(b);
+      return Math.hypot(ca.x - cb.x, ca.y - cb.y);
+    }
+
+    function syncDetectedFaces(newBoxes, now) {
+      const updatedFaces = [];
+      const usedOldIndices = new Set();
+
+      for (const box of newBoxes) {
+        let bestIndex = -1;
+        let bestDistance = Infinity;
+
+        for (let i = 0; i < detectedFaces.length; i++) {
+          if (usedOldIndices.has(i)) continue;
+
+          const oldFace = detectedFaces[i];
+          const dist = centerDistance(oldFace, box);
+
+          if (dist < bestDistance) {
+            bestDistance = dist;
+            bestIndex = i;
+          }
+        }
+
+        if (bestIndex !== -1 && bestDistance <= faceMatchDistance) {
+          const oldFace = detectedFaces[bestIndex];
+          usedOldIndices.add(bestIndex);
+
+          updatedFaces.push({
+            id: oldFace.id,
+            x: box.x,
+            y: box.y,
+            w: box.w,
+            h: box.h,
+            lastSeen: now
+          });
+        } else {
+          updatedFaces.push({
+            id: nextFaceId++,
+            x: box.x,
+            y: box.y,
+            w: box.w,
+            h: box.h,
+            lastSeen: now
+          });
+        }
+      }
+
+      for (let i = 0; i < detectedFaces.length; i++) {
+        if (usedOldIndices.has(i)) continue;
+
+        const oldFace = detectedFaces[i];
+        if (now - oldFace.lastSeen <= detectionHoldMs) {
+          updatedFaces.push(oldFace);
+        }
+      }
+
+      detectedFaces = updatedFaces;
+    }
+
+    function updateFaceDetection(now) {
+      if (!faceDetector || !video.videoWidth || !video.videoHeight) return;
+      if (now - lastDetectionRun < detectionIntervalMs) return;
+      if (video.currentTime === lastVideoTime) return;
+
+      lastVideoTime = video.currentTime;
+      lastDetectionRun = now;
+
+      const result = faceDetector.detectForVideo(video, now);
+
+      if (result && result.detections && result.detections.length > 0) {
+        const boxes = result.detections.map(det => ({
+          x: det.boundingBox.originX,
+          y: det.boundingBox.originY,
+          w: det.boundingBox.width,
+          h: det.boundingBox.height
+        }));
+
+        syncDetectedFaces(boxes, now);
+      } else {
+        detectedFaces = detectedFaces.filter(face => now - face.lastSeen <= detectionHoldMs);
+      }
+    }
+
+    function drawMirroredCover(targetCtx, source, targetW, targetH) {
+      const rect = computeCoverRect(
+        source.videoWidth || source.width,
+        source.videoHeight || source.height,
+        targetW,
+        targetH
+      );
+
+      targetCtx.save();
+      targetCtx.translate(targetW, 0);
+      targetCtx.scale(-1, 1);
+      targetCtx.drawImage(source, rect.x, rect.y, rect.w, rect.h);
+      targetCtx.restore();
+
+      return rect;
+    }
+
+    function clamp(v, min, max) {
+      return Math.max(min, Math.min(max, v));
+    }
+
+    function getFaceSortedList() {
+      return [...detectedFaces].sort((a, b) => (b.w * b.h) - (a.w * a.h));
+    }
+
+    function getActiveFace(now) {
+      const faces = getFaceSortedList();
+      if (!faces.length) return null;
+
+      if (faces.length === 1) {
+        faceCycleIndex = 0;
+        return faces[0];
+      }
+
+      if (now - lastFaceCycleSwitch > FACE_SWITCH_INTERVAL_MS) {
+        faceCycleIndex = (faceCycleIndex + 1) % faces.length;
+        lastFaceCycleSwitch = now;
+      }
+
+      if (faceCycleIndex >= faces.length) {
+        faceCycleIndex = 0;
+      }
+
+      return faces[faceCycleIndex];
+    }
+
+    function drawFaceFullscreenToBuffer(targetCtx, face, targetW, targetH, lockStrength = 0) {
+      if (!face || !video.videoWidth || !video.videoHeight) return;
+
+      const expandX = face.w * (1.0 + lockStrength * 0.25);
+      const expandY = face.h * (1.35 + lockStrength * 0.35);
+
+      let sx = face.x - expandX * 0.5;
+      let sy = face.y - expandY * 0.38;
+      let sw = face.w + expandX;
+      let sh = face.h + expandY;
+
+      sx = clamp(sx, 0, video.videoWidth - 1);
+      sy = clamp(sy, 0, video.videoHeight - 1);
+      sw = clamp(sw, 1, video.videoWidth - sx);
+      sh = clamp(sh, 1, video.videoHeight - sy);
+
+      const dst = computeCoverRect(sw, sh, targetW, targetH);
+
+      const jitterX = lockStrength > 0 ? ((Math.random() - 0.5) * targetW * 0.03) : 0;
+      const jitterY = lockStrength > 0 ? ((Math.random() - 0.5) * targetH * 0.02) : 0;
+
+      targetCtx.save();
+      targetCtx.translate(targetW, 0);
+      targetCtx.scale(-1, 1);
+      targetCtx.drawImage(
+        video,
+        sx, sy, sw, sh,
+        dst.x + jitterX, dst.y + jitterY, dst.w, dst.h
+      );
+      targetCtx.restore();
+    }
+
+    function applyLightGlitch(targetCtx, sourceCanvas, now, intensity = 1) {
+      targetCtx.drawImage(sourceCanvas, 0, 0);
+
+      const strong = intensity >= 2.5;
+
+      const slices = strong
+        ? 8 + ((Math.sin(now * 0.0026) * 0.5 + 0.5) * 10 | 0)
+        : 2 + ((Math.sin(now * 0.0015) * 0.5 + 0.5) * 2 | 0);
+
+      const maxOffset = strong ? 0.18 : 0.018;
+      const bandAlpha = strong ? 0.08 : 0.012;
+      const whiteLines = strong ? 16 : 4;
+
+      for (let i = 0; i < slices; i++) {
+        const sliceH = strong
+          ? Math.max(1, (PH * (0.004 + Math.random() * 0.04)) | 0)
+          : 1 + ((Math.random() * 2) | 0);
+
+        const sy = Math.max(0, Math.floor(Math.random() * Math.max(1, PH - sliceH)));
+        const offset = ((Math.random() - 0.5) * PW * maxOffset) | 0;
+
+        targetCtx.drawImage(
+          sourceCanvas,
+          0, sy, PW, sliceH,
+          offset, sy, PW, sliceH
+        );
+      }
+
+      targetCtx.fillStyle = `rgba(255,255,255,${bandAlpha})`;
+      for (let i = 0; i < whiteLines; i++) {
+        const y = (Math.random() * PH) | 0;
+        const h = strong ? 1 + (Math.random() * 2 | 0) : 1;
+        targetCtx.fillRect(0, y, PW, h);
+      }
+
+      if (strong) {
+        targetCtx.fillStyle = "rgba(0,255,120,0.05)";
+        for (let i = 0; i < 5; i++) {
+          const y = (Math.random() * PH) | 0;
+          const h = 1 + (Math.random() * 5 | 0);
+          targetCtx.fillRect(0, y, PW, h);
+        }
+
+        targetCtx.fillStyle = "rgba(0,0,0,0.12)";
+        for (let i = 0; i < 4; i++) {
+          const y = (Math.random() * PH) | 0;
+          const h = 2 + (Math.random() * 10 | 0);
+          targetCtx.fillRect(0, y, PW, h);
+        }
+      }
+    }
+
+    function postProcessToMonochrome(sourceCtx, w, h, aggressive = false, lockStrength = 0, brightnessBoost = 0) {
+      const img = sourceCtx.getImageData(0, 0, w, h);
+      const data = img.data;
+
+      const noiseStrength = aggressive ? 28 : (8 + lockStrength * 10);
+      const minAlpha = aggressive ? 10 : 22;
+      const darkBias = aggressive ? 18 : 0;
+
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+
+        let brightness = (r * 0.299 + g * 0.587 + b * 0.114) | 0;
+        brightness += ((Math.random() * noiseStrength) - noiseStrength * 0.5) | 0;
+        brightness += brightnessBoost;
+        brightness -= darkBias;
+
+        if (aggressive) {
+          brightness = brightness < 35 ? 0 :
+                       brightness < 75 ? 45 :
+                       brightness < 130 ? 95 :
+                       brightness < 185 ? 160 : 220;
+        }
+
+        if (brightness < 0) brightness = 0;
+        if (brightness > 255) brightness = 255;
+
+        data[i] = brightness;
+        data[i + 1] = brightness;
+        data[i + 2] = brightness;
+        data[i + 3] = Math.max(minAlpha, brightness);
+      }
+
+      sourceCtx.putImageData(img, 0, 0);
+    }
+
+    function drawCameraTrailBase(now, aggressive = false) {
+      if (now - lastTrailClear >= (aggressive ? 1800 : clearTrailEveryMs)) {
+        camCtx.fillStyle = "#000";
+        camCtx.fillRect(0, 0, PW, PH);
+        lastTrailClear = now;
+      } else {
+        camCtx.fillStyle = `rgba(0,0,0,${aggressive ? 0.12 : trailFadeAlpha})`;
+        camCtx.fillRect(0, 0, PW, PH);
+      }
+
+      frameCtx.fillStyle = "#000";
+      frameCtx.fillRect(0, 0, PW, PH);
+
+      drawMirroredCover(frameCtx, video, PW, PH);
+      postProcessToMonochrome(frameCtx, PW, PH, aggressive);
+
+      applyLightGlitch(camCtx, frameCanvas, now, aggressive ? 3 : 1);
+
+      if (aggressive) {
+        camCtx.fillStyle = "rgba(0,0,0,0.10)";
+        for (let i = 0; i < 5; i++) {
+          const x = (Math.random() * PW) | 0;
+          const y = (Math.random() * PH) | 0;
+          const w = Math.max(6, (Math.random() * (PW * 0.12)) | 0);
+          const h = Math.max(3, (Math.random() * (PH * 0.05)) | 0);
+          camCtx.fillRect(x, y, w, h);
+        }
+      }
+
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, W, H);
+      ctx.drawImage(camBuffer, 0, 0, W, H);
+    }
+
+    function getLockStrength(now) {
+      if (now >= lockInUntil) return 0;
+      const t = (lockInUntil - now) / LOCKIN_DURATION_MS;
+      return Math.max(0, Math.min(1, t));
+    }
+
+    function drawFaceScanOverlay() {
+      const t = performance.now() * 0.0011;
+      const scanY = (Math.sin(t) * 0.5 + 0.5) * H;
+
+      ctx.save();
+
+      ctx.fillStyle = "rgba(0,255,102,0.012)";
+      for (let y = 0; y < H; y += 5) {
+        ctx.fillRect(0, y, W, 1);
+      }
+
+      const glowH = Math.max(18, H * 0.05);
+      const grad = ctx.createLinearGradient(0, scanY - glowH, 0, scanY + glowH);
+      grad.addColorStop(0, "rgba(0,255,102,0)");
+      grad.addColorStop(0.5, "rgba(0,255,102,0.045)");
+      grad.addColorStop(1, "rgba(0,255,102,0)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, scanY - glowH, W, glowH * 2);
+
+      ctx.strokeStyle = "rgba(0,255,102,0.55)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, scanY);
+      ctx.lineTo(W, scanY);
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(255,255,255,0.10)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, scanY + 1);
+      ctx.lineTo(W, scanY + 1);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+
+    function drawHudFaceDetected() {
+      const green = "#00ff66";
+
+      const boxW = W * 0.25;
+      const boxH = H * 0.16;
+      const margin = Math.max(16, W * 0.02);
+
+      const x = W - boxW - margin;
+      const y = margin;
+
+      ctx.save();
+
+      ctx.fillStyle = "rgba(0,0,0,0.16)";
+      ctx.fillRect(x, y, boxW, boxH);
+
+      ctx.strokeStyle = green;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, boxW, boxH);
+
+      ctx.font = `700 ${Math.max(14, Math.floor(boxW * 0.08))}px monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = green;
+      ctx.fillText("HUMAN ID DETECTED", x + boxW * 0.5, y + boxH * 0.42);
+
+      ctx.font = `500 ${Math.max(10, Math.floor(boxW * 0.04))}px monospace`;
+      ctx.fillStyle = "rgba(0,255,102,0.9)";
+      ctx.fillText("__scanning__", x + boxW * 0.5, y + boxH * 0.72);
+
+      ctx.restore();
+    }
+
+    function drawDetectedFaceMode(now, face) {
+      const lockStrength = getLockStrength(now);
+
+      frameCtx.fillStyle = "#000";
+      frameCtx.fillRect(0, 0, PW, PH);
+
+      drawFaceFullscreenToBuffer(frameCtx, face, PW, PH, lockStrength);
+      postProcessToMonochrome(frameCtx, PW, PH, false, lockStrength, 22);
+
+      camCtx.fillStyle = "#000";
+      camCtx.fillRect(0, 0, PW, PH);
+
+      const glitchIntensity = lockStrength > 0.01 ? (1.1 + lockStrength * 0.8) : 0.7;
+      applyLightGlitch(camCtx, frameCanvas, now, glitchIntensity);
+
+      if (lockStrength > 0.01) {
+        camCtx.fillStyle = `rgba(255,255,255,${0.025 * lockStrength})`;
+        for (let i = 0; i < 3; i++) {
+          const y = (Math.random() * PH) | 0;
+          const h = 1;
+          camCtx.fillRect(0, y, PW, h);
+        }
+      }
+
+      ctx.fillStyle = "#000";
+      ctx.fillRect(0, 0, W, H);
+      ctx.drawImage(camBuffer, 0, 0, W, H);
+
+      drawFaceScanOverlay();
+      drawHudFaceDetected();
+    }
+
+    function drawHudNoFace() {
+      const green = "#00ff66";
+      const red = "#ff3b30";
+
+      const boxW = W * 0.25;
+      const boxH = H * 0.16;
+      const margin = Math.max(16, W * 0.02);
+
+      const x = W - boxW - margin;
+      const y = margin;
+
+      ctx.save();
+
+      ctx.fillStyle = "rgba(0,0,0,0.18)";
+      ctx.fillRect(x, y, boxW, boxH);
+
+      ctx.strokeStyle = red;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, boxW, boxH);
+
+      ctx.font = `700 ${Math.max(14, Math.floor(boxW * 0.08))}px monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = red;
+      ctx.fillText("NO HUMAN DETECTED", x + boxW * 0.5, y + boxH * 0.42);
+
+      ctx.font = `500 ${Math.max(10, Math.floor(boxW * 0.04))}px monospace`;
+      ctx.fillStyle = green;
+      ctx.fillText("awaiting input...", x + boxW * 0.5, y + boxH * 0.72);
+
+      ctx.restore();
+    }
+
+    function drawOuterFrame() {
+      ctx.save();
+      ctx.strokeStyle = "#00ff66";
+      ctx.lineWidth = Math.max(3, Math.floor(Math.min(W, H) * 0.006));
+      ctx.strokeRect(
+        ctx.lineWidth * 0.5,
+        ctx.lineWidth * 0.5,
+        W - ctx.lineWidth,
+        H - ctx.lineWidth
+      );
+      ctx.restore();
+    }
+
+    function loop(now) {
+      frameCounter++;
+
+      if (!video.videoWidth || !video.videoHeight) {
+        drawBootStatus("Aguardando câmera…");
+        requestAnimationFrame(loop);
+        return;
+      }
+
+      updateFaceDetection(now);
+
+      const hasFace = detectedFaces.length > 0;
+
+      if (hasFace && !lastHasFace) {
+        lockInUntil = now + LOCKIN_DURATION_MS;
+        lastFaceCycleSwitch = now;
+      }
+
+      if (!hasFace && lastHasFace) {
+        faceCycleIndex = 0;
+      }
+
+      const activeFace = hasFace ? getActiveFace(now) : null;
+
+      if (hasFace && activeFace) {
+        drawDetectedFaceMode(now, activeFace);
+      } else {
+        drawCameraTrailBase(now, true);
+        drawHudNoFace();
+      }
+
+      lastHasFace = hasFace;
+
+      drawOuterFrame();
+      requestAnimationFrame(loop);
+    }
+
+    document.addEventListener("visibilitychange", async () => {
+      if (document.visibilityState === "visible" && started) {
+        await requestWakeLock();
+      }
+    });
+
+    window.addEventListener("resize", scheduleResize);
+    window.addEventListener("orientationchange", scheduleResize);
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", scheduleResize);
+    }
+
+    startBtn.addEventListener("click", startCamera);
+
+    resizeCanvas();
+  </script>
+</body>
+</html>
